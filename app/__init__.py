@@ -5,11 +5,15 @@ from app.extensions import db, jwt, migrate, api, cors
 from app.errors import register_error_handlers
 from app.logging_config import configure_logging
 from config import config_by_name
+from config.production import ProductionConfig
 
 
 def create_app(config_name=None):
     if config_name is None:
         config_name = os.getenv("FLASK_ENV", "development")
+
+    if config_name == 'production':
+        ProductionConfig.validate()
 
     flask_app = Flask(__name__)
     flask_app.config.from_object(config_by_name[config_name])
