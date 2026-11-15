@@ -236,16 +236,16 @@ class TestGetOrdersSellerScope:
 
 class TestUpdateOrderStatus:
 
-    def test_seller_owning_product_can_confirm_payment(self, client, seed_users, seed_order):
+    def test_seller_cannot_confirm_payment(self, client, db, seed_users, seed_order):
         token = get_auth_token(client, 'seller@test.com', 'password123')
 
         response = client.put(f'/api/v1/orders/{seed_order.id}', json={
             'status': 'paid'
         }, headers=auth_header(token))
-        data = response.get_json()
 
-        assert response.status_code == 200
-        assert data['data']['status'] == 'paid'
+        assert response.status_code == 403
+        db.session.refresh(seed_order)
+        assert seed_order.status == 'waiting_for_payment'
 
     def test_admin_can_confirm_payment(self, client, seed_users, seed_order):
         token = get_auth_token(client, 'admin@test.com', 'password123')
@@ -318,7 +318,7 @@ class TestUpdateOrderStatus:
         assert 'cannot change status' in response.get_json()['message']
 
     def test_update_status_stamps_updated_by(self, client, seed_users, seed_order):
-        token = get_auth_token(client, 'seller@test.com', 'password123')
+        token = get_auth_token(client, 'admin@test.com', 'password123')
 
         response = client.put(f'/api/v1/orders/{seed_order.id}', json={
             'status': 'paid'
@@ -326,7 +326,7 @@ class TestUpdateOrderStatus:
         data = response.get_json()
 
         assert response.status_code == 200
-        assert data['data']['updated_by'] == seed_users['seller'].id
+        assert data['data']['updated_by'] == seed_users['admin'].id
 
     def test_update_cancelled_order_rejected(self, client, seed_users, seed_order, db):
         seed_order.status = 'cancelled'
@@ -671,9 +671,10 @@ class TestStatusHistory:
         assert history[0]['changed_by']['name'] == 'buyer_test'
 
     def test_status_change_appends_history_in_order(self, client, db, seed_users, seed_order):
+        admin_token = get_auth_token(client, 'admin@test.com', 'password123')
         token = get_auth_token(client, 'seller@test.com', 'password123')
 
-        client.put(f'/api/v1/orders/{seed_order.id}', json={'status': 'paid'}, headers=auth_header(token))
+        client.put(f'/api/v1/orders/{seed_order.id}', json={'status': 'paid'}, headers=auth_header(admin_token))
         client.put(f'/api/v1/orders/{seed_order.id}', json={'status': 'processing'}, headers=auth_header(token))
         client.put(f'/api/v1/orders/{seed_order.id}', json={
             'status': 'shipped', 'tracking_id': 'JNE-1'
