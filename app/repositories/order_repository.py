@@ -5,7 +5,12 @@ from app.models.products import Product
 from app.models.product_images import ProductImage
 from app.extensions import db
 from app.utils.timezone import now_wib
+from app.validation import RESTOCK_STATUSES
 from decimal import Decimal
+
+
+class InsufficientStockError(Exception):
+    pass
 
 
 class OrderRepository:
@@ -63,13 +68,15 @@ class OrderRepository:
         return query.paginate(page=page, per_page=limit, error_out=False)
 
     @staticmethod
-    def get_by_id(order_id):
-        return (
+    def get_by_id(order_id, for_update=False):
+        query = (
             Order.query
             .options(OrderRepository._detail_load, OrderRepository._history_load)
             .filter_by(id=order_id)
-            .first()
         )
+        if for_update:
+            query = query.with_for_update().populate_existing()
+        return query.first()
 
     @staticmethod
     def get_active_by_id(order_id):
@@ -103,14 +110,42 @@ class OrderRepository:
                 sub_total=item_data['sub_total'],
             )
             db.session.add(order_item)
-            item_data['product'].stock -= item_data['quantity']
+            OrderRepository._decrement_stock(
+                item_data['product'], item_data['quantity']
+            )
 
         return order
 
     @staticmethod
+    def _decrement_stock(product, quantity):
+        updated = (
+            Product.query
+            .filter(Product.id == product.id, Product.stock >= quantity)
+            .update({Product.stock: Product.stock - quantity}, synchronize_session=False)
+        )
+        if updated == 0:
+            db.session.refresh(product)
+            raise InsufficientStockError(
+                f"insufficient stock for product {product.name} "
+                f"(available: {product.stock}, requested: {quantity})"
+            )
+
+    @staticmethod
+    def restock_items(order):
+        for item in order.items:
+            Product.query.filter_by(id=item.product_id).update(
+                {Product.stock: Product.stock + item.quantity},
+                synchronize_session=False,
+            )
+
+    @staticmethod
     def create(user_id, items_data, shipping=None):
-        order = OrderRepository._add(user_id, items_data, shipping)
-        db.session.commit()
+        try:
+            order = OrderRepository._add(user_id, items_data, shipping)
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            raise
         return order
 
     @staticmethod
@@ -145,11 +180,8 @@ class OrderRepository:
         if tracking_id is not None:
             order.tracking_id = tracking_id
 
-        if restock:
-            for item in order.items:
-                product = Product.query.get(item.product_id)
-                if product:
-                    product.stock += item.quantity
+        if restock and previous_status not in RESTOCK_STATUSES:
+            OrderRepository.restock_items(order)
 
         db.session.commit()
         return order

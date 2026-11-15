@@ -13,6 +13,7 @@ from app.services.payment_service import (
     InvalidSignatureError,
     PaymentNotFoundError,
     PaymentGatewayError,
+    PaymentMismatchError,
     MidtransError,
 )
 
@@ -36,9 +37,11 @@ def make_item(product_id=1, unit_price=Decimal('50000'), quantity=1, name='Item'
     )
 
 
-def make_payment(id=1, order_id=1, status='pending', reference='order-1-1'):
+def make_payment(id=1, order_id=1, status='pending', reference='order-1-1',
+                 amount=Decimal('50000')):
     return SimpleNamespace(
         id=id, order_id=order_id, status=status, payment_reference=reference,
+        amount=amount,
     )
 
 
@@ -274,13 +277,10 @@ class TestHandleNotification:
         order = make_order(status='waiting_for_payment', items=[item])
         order_repo.get_by_id.return_value = order
 
-        with patch('app.services.payment_service.Product') as product_cls:
-            product = SimpleNamespace(stock=10)
-            product_cls.query.get.return_value = product
-            PaymentService.handle_notification(signed_payload('order-1-1', 'expire'))
+        PaymentService.handle_notification(signed_payload('order-1-1', 'expire'))
 
         assert order.status == 'cancelled'
-        assert product.stock == 13
+        order_repo.restock_items.assert_called_once_with(order)
 
     def test_failed_attempt_keeps_order_waiting(self, app_ctx, payment_repo, order_repo, db_session):
         payment = make_payment(status='pending')
@@ -307,7 +307,7 @@ class TestHandleNotification:
 
         PaymentService.handle_notification(signed_payload('order-1-1', 'settlement'))
 
-        entry = db_session.add.call_args.args[0]
+        entry = db_session.session.add.call_args.args[0]
         assert entry.from_status == 'waiting_for_payment'
         assert entry.to_status == 'paid'
         assert entry.changed_by is None
@@ -338,9 +338,7 @@ class TestHandleNotification:
         order = make_order(status='paid', items=[make_item(quantity=1)])
         order_repo.get_by_id.return_value = order
 
-        with patch('app.services.payment_service.Product') as product_cls:
-            product_cls.query.get.return_value = SimpleNamespace(stock=5)
-            PaymentService.handle_notification(signed_payload('order-1-1', 'refund'))
+        PaymentService.handle_notification(signed_payload('order-1-1', 'refund'))
 
         assert payment_repo.update_from_notification.call_args.kwargs['new_status'] == 'refunded'
         assert order.status == 'cancelled'
@@ -360,3 +358,100 @@ class TestHandleNotification:
         PaymentService.handle_notification(signed_payload('order-1-1', 'weird_status'))
 
         assert not payment_repo.update_from_notification.called
+
+
+class TestWebhookAmountAndStatusCode:
+
+    def test_gross_amount_mismatch_rejected(self, app_ctx, payment_repo, order_repo, db_session):
+        payment_repo.get_by_reference.return_value = make_payment(status='pending')
+        order = make_order(status='waiting_for_payment')
+        order_repo.get_by_id.return_value = order
+
+        with pytest.raises(PaymentMismatchError):
+            PaymentService.handle_notification(
+                signed_payload('order-1-1', 'settlement', gross='1.00')
+            )
+
+        assert not payment_repo.update_from_notification.called
+        assert order.status == 'waiting_for_payment'
+
+    def test_gross_amount_normalized_decimal_matches(self, app_ctx, payment_repo, order_repo, db_session):
+        payment_repo.get_by_reference.return_value = make_payment(status='pending', amount=Decimal('50000.00'))
+        order_repo.get_by_id.return_value = make_order(status='waiting_for_payment')
+
+        PaymentService.handle_notification(
+            signed_payload('order-1-1', 'settlement', gross='50000')
+        )
+
+        assert payment_repo.update_from_notification.call_args.kwargs['new_status'] == 'paid'
+
+    def test_unparseable_gross_amount_rejected(self, app_ctx, payment_repo, order_repo, db_session):
+        payment_repo.get_by_reference.return_value = make_payment(status='pending')
+
+        with pytest.raises(PaymentMismatchError):
+            PaymentService.handle_notification(
+                signed_payload('order-1-1', 'settlement', gross='abc')
+            )
+
+    def test_settlement_with_bad_status_code_rejected(self, app_ctx, payment_repo, order_repo, db_session):
+        payment_repo.get_by_reference.return_value = make_payment(status='pending')
+        order = make_order(status='waiting_for_payment')
+        order_repo.get_by_id.return_value = order
+
+        with pytest.raises(PaymentMismatchError):
+            PaymentService.handle_notification(
+                signed_payload('order-1-1', 'settlement', status_code='500')
+            )
+
+        assert not payment_repo.update_from_notification.called
+        assert order.status == 'waiting_for_payment'
+
+    def test_deny_with_non_success_status_code_still_processed(self, app_ctx, payment_repo, order_repo, db_session):
+        payment_repo.get_by_reference.return_value = make_payment(status='pending')
+        order_repo.get_by_id.return_value = make_order(status='waiting_for_payment')
+
+        PaymentService.handle_notification(
+            signed_payload('order-1-1', 'deny', status_code='202')
+        )
+
+        assert payment_repo.update_from_notification.call_args.kwargs['new_status'] == 'failed'
+
+    def test_webhook_reads_payment_with_row_lock(self, app_ctx, payment_repo, order_repo, db_session):
+        payment_repo.get_by_reference.return_value = make_payment(status='pending')
+        order_repo.get_by_id.return_value = make_order(status='waiting_for_payment')
+
+        PaymentService.handle_notification(signed_payload('order-1-1', 'settlement'))
+
+        payment_repo.get_by_reference.assert_called_once_with('order-1-1', for_update=True)
+        order_repo.get_by_id.assert_called_once_with(1, for_update=True)
+
+
+class TestSettlementAfterOrderClosed:
+
+    def test_settlement_for_cancelled_order_keeps_order_and_marks_payment_paid(
+            self, app_ctx, payment_repo, order_repo, db_session):
+        payment = make_payment(status='expired')
+        payment_repo.get_by_reference.return_value = payment
+        order = make_order(status='cancelled')
+        order_repo.get_by_id.return_value = order
+
+        PaymentService.handle_notification(signed_payload('order-1-1', 'settlement'))
+
+        assert payment_repo.update_from_notification.call_args.kwargs['new_status'] == 'paid'
+        assert order.status == 'cancelled'
+        order_repo.restock_items.assert_not_called()
+        assert not db_session.session.add.called
+        app_ctx.logger.error.assert_called_once()
+        assert 'MANUAL REFUND REQUIRED' in app_ctx.logger.error.call_args.args[0]
+
+    def test_settlement_for_already_paid_order_flagged_for_refund(
+            self, app_ctx, payment_repo, order_repo, db_session):
+        payment_repo.get_by_reference.return_value = make_payment(status='pending')
+        order = make_order(status='paid')
+        order_repo.get_by_id.return_value = order
+
+        PaymentService.handle_notification(signed_payload('order-1-1', 'settlement'))
+
+        assert order.status == 'paid'
+        app_ctx.logger.error.assert_called_once()
+        assert 'MANUAL REFUND REQUIRED' in app_ctx.logger.error.call_args.args[0]

@@ -15,6 +15,7 @@ from app.services.payment_service import (
     InvalidSignatureError,
     PaymentNotFoundError,
     PaymentGatewayError,
+    PaymentMismatchError,
 )
 from app.auth import roles_required
 from app.utils.auth_context import current_user_id, current_role
@@ -107,5 +108,8 @@ class MidtransWebhook(MethodView):
             abort(403, message="invalid signature")
         except PaymentNotFoundError as e:
             abort(404, message=str(e))
+        except PaymentMismatchError as e:
+            current_app.logger.warning('rejected webhook: %s', str(e))
+            abort(400, message=str(e))
 
         return make_response('notification processed')

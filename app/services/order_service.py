@@ -1,4 +1,4 @@
-from app.repositories.order_repository import OrderRepository
+from app.repositories.order_repository import OrderRepository, InsufficientStockError
 from app.repositories.user_address_repository import UserAddressRepository
 from app.validation import (
     ALLOWED_TRANSITIONS,
@@ -31,10 +31,6 @@ class OrderPermissionError(Exception):
 
 
 class ProductNotFoundError(Exception):
-    pass
-
-
-class InsufficientStockError(Exception):
     pass
 
 
@@ -189,7 +185,7 @@ class OrderService:
 
     @staticmethod
     def update_status(order_id, data, user_id=None, role=None):
-        order = OrderRepository.get_by_id(order_id)
+        order = OrderRepository.get_by_id(order_id, for_update=True)
         if not order:
             raise OrderNotFoundError("order not found")
 

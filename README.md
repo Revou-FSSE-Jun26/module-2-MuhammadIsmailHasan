@@ -113,7 +113,7 @@ Status changes and soft-deletion are two separate concerns on two endpoints.
 ```mermaid
 stateDiagram-v2
     [*] --> waiting_for_payment
-    waiting_for_payment --> paid: seller/admin confirms payment
+    waiting_for_payment --> paid: Midtrans settlement webhook
     paid --> processing
     processing --> shipped: requires tracking_id
     shipped --> delivered
@@ -174,6 +174,13 @@ sequenceDiagram
   established by verifying Midtrans's SHA512 signature. Idempotent — duplicate
   notifications are ignored, and it always answers `200` so Midtrans stops
   retrying.
+- **Payment must match the order.** A webhook whose `gross_amount` differs from
+  the payment amount, or whose `status_code` is not `200`/`201`/`202` for a
+  settlement, is rejected with `400` and changes nothing.
+- **Settlement after cancellation.** If a `settlement` arrives for an order that
+  is no longer `waiting_for_payment` (for example, already expired), the payment
+  is recorded as `paid`, the order status is kept, and an `ERROR` log line
+  `MANUAL REFUND REQUIRED` is written. Refund these manually.
 - **Safe against out-of-order webhooks.** A `paid` payment is never regressed by
   a late `deny`/`expire` notification — once paid, only a `refund` may change it;
   a `refunded` payment is fully terminal. This protects the correct final state
@@ -829,7 +836,7 @@ carry the full schema, validation rules, and live examples.
 
 | Field | Type | Required | Notes |
 |-------|------|----------|-------|
-| `status` | string | yes | `paid`, `processing`, `shipped`, `delivered`, `returned`, `cancelled` |
+| `status` | string | yes | `processing`, `shipped`, `delivered`, `returned`, `cancelled`; `paid` is admin-only (normally set by the Midtrans webhook); sellers cannot set `paid` |
 | `tracking_id` | string | conditional | required for `processing → shipped`; 1–100 chars |
 
 **`PUT /orders/<id>/address`**

@@ -1,5 +1,6 @@
 import hashlib
 from datetime import timedelta
+from decimal import Decimal, InvalidOperation
 
 from flask import current_app
 
@@ -7,7 +8,6 @@ from app.extensions import db
 from app.repositories.payment_repository import PaymentRepository
 from app.repositories.order_repository import OrderRepository
 from app.models.orders import OrderStatusHistory
-from app.models.products import Product
 from app.models.users import User
 from app.utils.timezone import now_wib
 from app.integrations.midtrans import create_snap_transaction, MidtransError
@@ -39,6 +39,13 @@ class PaymentNotFoundError(Exception):
 
 class PaymentGatewayError(Exception):
     pass
+
+
+class PaymentMismatchError(Exception):
+    pass
+
+
+SUCCESS_STATUS_CODES = ('200', '201', '202')
 
 
 class PaymentService:
@@ -167,10 +174,15 @@ class PaymentService:
             order_ref, status_code, gross_amount, signature_key
         )
 
-        payment = PaymentRepository.get_by_reference(order_ref)
+        payment = PaymentRepository.get_by_reference(order_ref, for_update=True)
         if not payment:
             raise PaymentNotFoundError(
                 f"no payment found for reference {order_ref}"
+            )
+
+        if not _amounts_match(payment.amount, gross_amount):
+            raise PaymentMismatchError(
+                f"gross_amount {gross_amount} does not match payment amount"
             )
 
         fraud_status = payload.get('fraud_status')
@@ -184,6 +196,11 @@ class PaymentService:
                 transaction_status, fraud_status, payment.id,
             )
             return payment
+
+        if new_payment_status == 'paid' and str(status_code) not in SUCCESS_STATUS_CODES:
+            raise PaymentMismatchError(
+                f"status_code {status_code} is not valid for a settled payment"
+            )
 
         if payment.status == new_payment_status:
             settlement_time = _parse_dt(payload.get('settlement_time'))
@@ -227,7 +244,8 @@ class PaymentService:
         target_order_status = PAYMENT_STATUS_TO_ORDER_STATUS.get(new_payment_status)
         if target_order_status:
             PaymentService._apply_order_status(
-                payment.order_id, target_order_status, new_payment_status
+                payment.order_id, target_order_status, new_payment_status,
+                payment_id=payment.id,
             )
 
         db.session.commit()
@@ -239,9 +257,17 @@ class PaymentService:
         return payment
 
     @staticmethod
-    def _apply_order_status(order_id, target_status, payment_status):
-        order = OrderRepository.get_by_id(order_id)
+    def _apply_order_status(order_id, target_status, payment_status, payment_id=None):
+        order = OrderRepository.get_by_id(order_id, for_update=True)
         if not order:
+            return
+
+        if target_status == 'paid' and order.status != 'waiting_for_payment':
+            current_app.logger.error(
+                'MANUAL REFUND REQUIRED: payment %s settled but order %s is '
+                'already %s; order status unchanged',
+                payment_id, order_id, order.status,
+            )
             return
 
         if target_status == 'cancelled':
@@ -260,9 +286,6 @@ class PaymentService:
                     )
                     return
 
-        if target_status == 'paid' and order.status != 'waiting_for_payment':
-            return
-
         previous_status = order.status
         order.status = target_status
         db.session.add(OrderStatusHistory(
@@ -273,15 +296,22 @@ class PaymentService:
         ))
 
         if target_status == 'cancelled':
-            for item in order.items:
-                product = Product.query.get(item.product_id)
-                if product:
-                    product.stock += item.quantity
+            OrderRepository.restock_items(order)
 
 
 def _constant_time_equals(a, b):
     import hmac
     return hmac.compare_digest(a, b)
+
+
+def _amounts_match(expected, received):
+    try:
+        received_amount = Decimal(str(received))
+    except (InvalidOperation, TypeError, ValueError):
+        return False
+    if not received_amount.is_finite():
+        return False
+    return received_amount == Decimal(str(expected))
 
 
 def _parse_dt(value):

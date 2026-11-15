@@ -194,16 +194,14 @@ class TestUpdateStatus:
             order, 'processing', updated_by=7, tracking_id=None, restock=False
         )
 
-    def test_seller_confirms_payment(self, repo):
+    def test_seller_cannot_confirm_payment(self, repo):
         order = make_order(status='waiting_for_payment', user_id=99)
         repo.get_by_id.return_value = order
         repo.order_has_seller_product.return_value = True
-        repo.update_status.return_value = order
 
-        OrderService.update_status(1, {'status': 'paid'}, user_id=7, role='seller')
-        repo.update_status.assert_called_once_with(
-            order, 'paid', updated_by=7, tracking_id=None, restock=False
-        )
+        with pytest.raises(OrderPermissionError):
+            OrderService.update_status(1, {'status': 'paid'}, user_id=7, role='seller')
+        repo.update_status.assert_not_called()
 
     def test_seller_advances_shipped_to_delivered(self, repo):
         order = make_order(status='shipped', user_id=99)

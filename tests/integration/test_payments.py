@@ -234,3 +234,72 @@ class TestGetPayment:
             headers=auth_header(token),
         )
         assert response.status_code == 200
+
+
+class TestWebhookHardening:
+
+    def _create_pending_payment(self, client, seed_order):
+        token = get_auth_token(client, 'buyer@test.com', 'password123')
+        with patch('app.services.payment_service.create_snap_transaction') as gw:
+            gw.return_value = {'token': 't', 'redirect_url': 'https://snap/t'}
+            resp = client.post('/api/v1/payments/', json={
+                'order_id': seed_order.id,
+            }, headers=auth_header(token))
+        return resp.get_json()['data']['payment_reference']
+
+    def test_gross_amount_mismatch_rejected(self, client, seed_order, db):
+        reference = self._create_pending_payment(client, seed_order)
+
+        response = client.post(
+            '/api/v1/payments/webhook/midtrans',
+            json=webhook_body(reference, 'settlement', gross='1.00'),
+        )
+
+        assert response.status_code == 400
+        order = db.session.get(Order, seed_order.id)
+        assert order.status == 'waiting_for_payment'
+        payment = Payment.query.filter_by(payment_reference=reference).first()
+        assert payment.status == 'pending'
+
+    def test_settlement_with_non_success_status_code_rejected(self, client, seed_order, db):
+        reference = self._create_pending_payment(client, seed_order)
+
+        response = client.post(
+            '/api/v1/payments/webhook/midtrans',
+            json=webhook_body(reference, 'settlement', status_code='500'),
+        )
+
+        assert response.status_code == 400
+        order = db.session.get(Order, seed_order.id)
+        assert order.status == 'waiting_for_payment'
+
+    def test_duplicate_expire_restocks_once(self, client, seed_order, seed_products, db):
+        reference = self._create_pending_payment(client, seed_order)
+        db.session.refresh(seed_products[0])
+        stock_before = seed_products[0].stock
+
+        for _ in range(2):
+            response = client.post(
+                '/api/v1/payments/webhook/midtrans',
+                json=webhook_body(reference, 'expire', status_code='202'),
+            )
+            assert response.status_code == 200
+
+        db.session.refresh(seed_products[0])
+        assert seed_products[0].stock == stock_before + seed_order.items[0].quantity
+        order = db.session.get(Order, seed_order.id)
+        assert order.status == 'cancelled'
+
+    def test_settlement_after_expiry_keeps_order_cancelled(self, client, seed_order, db):
+        reference = self._create_pending_payment(client, seed_order)
+        client.post('/api/v1/payments/webhook/midtrans',
+                    json=webhook_body(reference, 'expire', status_code='202'))
+
+        response = client.post('/api/v1/payments/webhook/midtrans',
+                               json=webhook_body(reference, 'settlement'))
+
+        assert response.status_code == 200
+        order = db.session.get(Order, seed_order.id)
+        assert order.status == 'cancelled'
+        payment = Payment.query.filter_by(payment_reference=reference).first()
+        assert payment.status == 'paid'

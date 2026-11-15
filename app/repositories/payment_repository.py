@@ -18,10 +18,11 @@ class PaymentRepository:
         return payment
 
     @staticmethod
-    def get_by_reference(payment_reference):
-        return Payment.query.filter_by(
-            payment_reference=payment_reference
-        ).first()
+    def get_by_reference(payment_reference, for_update=False):
+        query = Payment.query.filter_by(payment_reference=payment_reference)
+        if for_update:
+            query = query.with_for_update().populate_existing()
+        return query.first()
 
     @staticmethod
     def get_by_id(payment_id):
